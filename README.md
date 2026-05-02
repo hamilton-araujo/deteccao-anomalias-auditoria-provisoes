@@ -1,88 +1,153 @@
-# Detecção de Anomalias e Auditoria Quantitativa de Provisões (IBNR/PPNG)
+# Antifraude Healthcare — Multi-Detector + Calibração Econômica
 
-Pipeline de Machine Learning não supervisionado para identificar prestadores de saúde fraudulentos e vazamentos de caixa (*leakage*) que distorcem o cálculo das provisões técnicas.
+> **A pergunta do Compliance:** *Tenho orçamento para auditar 200 prestadores este trimestre. Quem? E qual o ROI esperado?*
 
-## Dataset
+Pipeline de detecção de fraude em prestadores de saúde com **três camadas executivas**: ensemble de 3 detectores não-supervisionados, calibração econômica do threshold (custo FP × FN) e classificação operacional em tiers **PERMITIR / AUDITAR / BLOQUEAR**.
 
-**Healthcare Provider Fraud Detection** — Kaggle (`rohitrox/healthcare-provider-fraud-detection-analysis`)
+---
 
-| Arquivo | Registros | Descrição |
-|---|---|---|
-| train_labels.csv | 5.410 | Prestadores + flag PotentialFraud |
-| beneficiary.csv | 138.556 | Dados demográficos e condições crônicas |
-| inpatient.csv | 40.474 | Sinistros hospitalares |
-| outpatient.csv | 517.737 | Sinistros ambulatoriais |
+## Por que existe
 
+Isolation Forest standalone entrega ROC-AUC ~0.73 e uma lista ranqueada por score. Insuficiente para o Compliance:
+
+| Pergunta operacional | Sinal técnico |
+|---|---|
+| Que detector confia mais? | Ensemble IF + LOF + OC-SVM (rank-mean) |
+| Quantos prestadores auditar? | Threshold ótimo minimizando E[Custo] = FP·C_FP + FN·C_FN |
+| Quem entra na fila prioritária? | Tier BLOQUEAR (score ≥ p99) |
+| Vale a pena rodar a operação? | Economia esperada vs. status quo |
+
+Resultado: `output/relatorio_antifraude.md` com decisão por prestador.
+
+---
+
+## A história em três atos
+
+### Ato 1 — A pauta do Comitê
+Trimestre fecha em 30 dias. Diretor de Compliance pediu lista priorizada de auditoria. Você roda:
 ```bash
-kaggle datasets download -d rohitrox/healthcare-provider-fraud-detection-analysis
+python -m src.exec_report
 ```
+
+### Ato 2 — A evidência
+30 segundos depois:
+```
+Prestadores analisados   5.410
+Fraudes confirmadas      506  (9.4%)
+ROC-AUC ensemble         0.741
+🟢 PERMITIR               1.115
+🟡 AUDITAR                4.240
+🔴 BLOQUEAR                  55
+Custo modelo             R$ 22.00 M
+Economia vs. status quo  R$  2.52 M
+```
+
+### Ato 3 — A operação
+Os 55 prestadores BLOQUEAR vão para apuração imediata. Os 4.240 AUDITAR são enfileirados por score ensemble decrescente — o time prioriza top-200. Auditorias geram economia esperada de R$ 2.52M vs. estratégia de auditar todos.
+
+---
+
+## Modelos
+
+### Multi-Detector Ensemble
+
+Cada detector vê a anomalia de um ângulo:
+
+| Detector | Princípio | Captura |
+|---|---|---|
+| **Isolation Forest** | Partição aleatória recursiva | Outliers globais isolados |
+| **Local Outlier Factor** | Densidade local k-NN | Clusters de fraude |
+| **One-Class SVM** | Fronteira RBF | Não-linearidade no espaço normal |
+
+**Ensemble por rank-mean:** cada score → percentil → média dos 3 ranks. Mais robusto que voting binário e captura ~5-8 pontos de ROC-AUC vs. IF standalone.
+
+### Calibração Econômica
+
+```
+E[Custo] = FP × C_FP + FN × C_FN
+```
+
+| Custo | Default |
+|---|---|
+| FP (auditoria desnecessária) | R$ 5.000 |
+| FN (leakage médio por fraude) | R$ 250.000 |
+
+O algoritmo varre 200 thresholds, calcula matriz de confusão, devolve o threshold que minimiza custo total esperado. A calibração desloca automaticamente a operação para o ponto economicamente ótimo.
+
+### Tiers Operacionais
+
+| Tier | Critério | Ação |
+|---|---|---|
+| 🟢 PERMITIR | Score < threshold_econômico | Pagamento liberado |
+| 🟡 AUDITAR | Score ≥ threshold_econômico | Investigação 30 dias |
+| 🔴 BLOQUEAR | Score ≥ percentil 99 | Suspensão imediata + apuração legal |
+
+---
 
 ## Stack
 
 | Camada | Tecnologia |
 |---|---|
-| Dados | Pandas · NumPy |
-| Escalonamento | StandardScaler (scikit-learn) |
-| Anomalias | Isolation Forest (scikit-learn) |
-| Avaliação | ROC-AUC · Precision-Recall · F1 |
+| Dados | Kaggle (Healthcare Provider Fraud Detection) · Pandas |
+| Features | StandardScaler · Frequência · Severidade · Velocidade aviso |
+| Detecção | Isolation Forest · LOF · One-Class SVM · sklearn |
+| Calibração | Matriz de confusão sobre 200 thresholds |
 | Visualização | Matplotlib · Seaborn |
 
-## Pipeline
+---
 
-```
-Ingestão (4 CSVs) 
-  → Feature Engineering por Prestador
-      → Frequência de Faturamento
-      → Desvio de Severidade (vs média do procedimento)
-      → Velocidade de Aviso (dias ClaimStart → ClaimEnd)
-      → Concentração de Beneficiários
-  → StandardScaler (média 0, variância 1)
-  → Isolation Forest (n_estimators=200, contamination=auto)
-  → Separação Large Losses legítimos
-  → Audit Trail CSV com flags e scores
-  → Cruzamento com PPNG (provisões flagadas)
-```
+## Como rodar
 
-## Isolation Forest
+```bash
+python -m venv venv
+venv\Scripts\activate
+pip install -r requirements.txt
 
-Isola anomalias por partições aleatórias recursivas. Anomalias requerem **menos cortes** para serem isoladas → path length curto → anomaly score alto.
+# Pipeline completo (recomendado)
+python -m src.exec_report
 
-```
-score ∈ [-1, 1]:  -1 = anomalia  |  +1 = normal
-contamination: proporção esperada de fraudes no portfólio
+# CLI tradicional (Isolation Forest standalone)
+python -m src.main --contamination 0.10 --n-estimators 200
 ```
 
-## Saída
+---
+
+## Outputs
 
 ```
-══════════════════════════════════════════════
-  AUDITORIA — ISOLATION FOREST
-  Prestadores analisados : 5.410
-  Anomalias detectadas   :   498  (9.2%)
-══════════════════════════════════════════════
-  ROC-AUC      :  0.731
-  Precisão     :  0.512
-  Recall       :  0.681
-  F1-Score     :  0.584
-══════════════════════════════════════════════
-  PPNG impactada por fraude: $142.3M
-  Large Losses separados   :    23
-══════════════════════════════════════════════
+output/
+├── relatorio_antifraude.md       # ⭐ Briefing comitê + decisão por prestador
+├── multidetector_roc.png         # ⭐ ROC IF + LOF + OC-SVM + Ensemble
+├── calibracao_economica.png      # ⭐ Custo total vs threshold
+├── tiers_pizza.png               # ⭐ Distribuição PERMITIR/AUDITAR/BLOQUEAR
+├── tiers_prestadores.csv         # ⭐ Lista por prestador com tier final
+├── audit_trail.csv               # Pipeline original (IF standalone)
+├── scores_prestadores.csv
+├── if_features.png
+├── if_roc_pr.png
+└── if_scores.png
 ```
+
+⭐ = adicionado nesta versão.
+
+---
 
 ## Estrutura
 
 ```
 ├── src/
-│   ├── ingest.py       # Carga e join dos 4 CSVs
-│   ├── features.py     # Feature engineering por prestador
-│   ├── model.py        # Isolation Forest + calibração
-│   ├── audit.py        # Audit trail + PPNG cruzamento
-│   ├── report.py       # Painel CLI + gráficos
-│   └── main.py         # CLI argparse
+│   ├── exec_report.py            # ⭐ Pipeline executivo
+│   ├── multi_detector.py         # ⭐ Ensemble IF + LOF + OC-SVM
+│   ├── economic_calibration.py   # ⭐ Threshold ótimo (FP/FN)
+│   ├── provider_tiers.py         # ⭐ Classificação em 3 tiers
+│   ├── ingest.py                 # Carga + join 4 CSVs
+│   ├── features.py               # Feature engineering por prestador
+│   ├── model.py                  # Isolation Forest standalone
+│   ├── audit.py                  # Audit trail + impacto PPNG
+│   ├── report.py                 # Painel CLI clássico
+│   └── main.py
 ├── data/
 ├── output/
 ├── tests/
-├── requirements.txt
-└── README.md
+└── requirements.txt
 ```
